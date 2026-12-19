@@ -628,10 +628,10 @@ where
                 let has_pmap_page = index % 8 == 0;
                 let has_fmap_page = has_pmap_page
                     && index >= FMAP_FIRST_SIZE
-                    && (index - FMAP_FIRST_SIZE) % FMAP_PAGE_COUNT == 0;
+                    && (index - FMAP_FIRST_SIZE).is_multiple_of(FMAP_PAGE_COUNT);
                 let has_fpmap_page = has_pmap_page
                     && index >= FPMAP_FIRST_SIZE
-                    && (index - FPMAP_FIRST_SIZE) % FPMAP_PAGE_COUNT == 0;
+                    && (index - FPMAP_FIRST_SIZE).is_multiple_of(FPMAP_PAGE_COUNT);
 
                 let index =
                     <<<Pst as PstFile>::ByteIndex as ByteIndex>::Index as TryFrom<u64>>::try_from(

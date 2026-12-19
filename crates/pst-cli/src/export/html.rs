@@ -63,15 +63,14 @@ fn wrap_html_body(html: &str, _charset: Option<&str>) -> Result<String> {
     // Check if already wrapped in html tags (case-insensitive)
     let html_trimmed = html.trim();
     let lower_trimmed = html_trimmed.to_ascii_lowercase();
-    let structured = if lower_trimmed.starts_with("<html") || lower_trimmed.starts_with("<!doctype") {
+    let structured = if lower_trimmed.starts_with("<html") || lower_trimmed.starts_with("<!doctype")
+    {
         // Already properly structured HTML — normalize charset to UTF-8
         // so browsers don't misinterpret the (already UTF-8) Rust string.
         html.to_string()
     } else {
         // Wrap in basic HTML structure
-        format!(
-            r#"<html><head><meta charset="utf-8"></head><body>{html}</body></html>"#
-        )
+        format!(r#"<html><head><meta charset="utf-8"></head><body>{html}</body></html>"#)
     };
     Ok(sanitize_and_normalize_html(&structured))
 }
@@ -650,7 +649,9 @@ mod tests {
         assert!(!result.to_ascii_lowercase().contains("onerror"));
         assert!(!result.to_ascii_lowercase().contains("javascript:"));
         assert!(!result.to_ascii_lowercase().contains("file:///etc/passwd"));
-        assert!(!result.to_ascii_lowercase().contains("http-equiv=\"refresh\""));
+        assert!(!result
+            .to_ascii_lowercase()
+            .contains("http-equiv=\"refresh\""));
         assert!(result.contains("Safe"));
         assert_eq!(result.to_ascii_lowercase().matches("<html").count(), 1);
     }
@@ -666,7 +667,10 @@ mod tests {
 
     #[test]
     fn test_normalize_cid_key_mixed_case() {
-        assert_eq!(normalize_cid_key("Cid:<IMG001@Example.COM>"), "img001@example.com");
+        assert_eq!(
+            normalize_cid_key("Cid:<IMG001@Example.COM>"),
+            "img001@example.com"
+        );
     }
 
     #[test]
@@ -679,6 +683,9 @@ mod tests {
             content_location_keys: vec![],
         }];
         let rewritten = rewrite_inline_references(r#"<img src="cid:img1">"#, &entries);
-        assert!(rewritten.contains("src=\"my%20image%20%231.png\""), "got: {rewritten}");
+        assert!(
+            rewritten.contains("src=\"my%20image%20%231.png\""),
+            "got: {rewritten}"
+        );
     }
 }

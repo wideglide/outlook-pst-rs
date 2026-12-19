@@ -172,7 +172,10 @@ mod tests {
     #[test]
     fn test_neutralize_csv_formula() {
         assert_eq!(neutralize_csv_formula("normal"), "normal");
-        assert_eq!(neutralize_csv_formula("=cmd|'/C calc'!A0"), "'=cmd|'/C calc'!A0");
+        assert_eq!(
+            neutralize_csv_formula("=cmd|'/C calc'!A0"),
+            "'=cmd|'/C calc'!A0"
+        );
         assert_eq!(neutralize_csv_formula("+123"), "'+123");
         assert_eq!(neutralize_csv_formula("-123"), "'-123");
         assert_eq!(neutralize_csv_formula("@SUM(A1)"), "'@SUM(A1)");

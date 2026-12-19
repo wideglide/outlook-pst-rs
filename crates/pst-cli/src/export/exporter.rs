@@ -550,7 +550,10 @@ mod tests {
             .iter()
             .map(|e| e.resolved_filename.as_str())
             .collect();
-        assert_eq!(names, vec!["message_2.html", "doc_2.pdf", "doc.pdf", "doc_3.pdf"]);
+        assert_eq!(
+            names,
+            vec!["message_2.html", "doc_2.pdf", "doc.pdf", "doc_3.pdf"]
+        );
     }
 
     #[test]
@@ -560,6 +563,9 @@ mod tests {
         let injected = inject_message_header(html, &msg);
         let comment_end = injected.find("-->").unwrap();
         let header_pos = injected.find("<b>Subject:</b>").unwrap();
-        assert!(header_pos > comment_end, "header injected inside comment: {injected}");
+        assert!(
+            header_pos > comment_end,
+            "header injected inside comment: {injected}"
+        );
     }
 }

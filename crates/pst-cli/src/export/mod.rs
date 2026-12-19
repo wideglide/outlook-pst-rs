@@ -962,7 +962,12 @@ fn extract_message_data(message: &Rc<dyn Message>, folder_path: &str, depth: usi
 
     // Extract attachments from attachment table sub-nodes
     let attachments = if let Some(attachment_table) = message.attachment_table() {
-        extract_attachments(message.as_ref(), attachment_table.as_ref(), folder_path, depth)
+        extract_attachments(
+            message.as_ref(),
+            attachment_table.as_ref(),
+            folder_path,
+            depth,
+        )
     } else {
         Vec::new()
     };
@@ -1174,22 +1179,22 @@ fn extract_attachments(
 
         // Get attachment data (binary payload or embedded message rendered as HTML)
         let (effective_filename, effective_content_type, attachment_data) = match data {
-            Some(AttachmentData::Binary(bin)) => (filename, content_type, Some(bin.buffer().to_vec())),
+            Some(AttachmentData::Binary(bin)) => {
+                (filename, content_type, Some(bin.buffer().to_vec()))
+            }
             Some(AttachmentData::Message(embedded)) if depth < MAX_EMBEDDED_MESSAGE_DEPTH => {
                 let embedded_data = extract_message_data(&embedded, folder_path, depth + 1);
                 let embedded_html = exporter::render_message_html(&embedded_data, None);
-                let name = filename
-                    .filter(|s| !s.trim().is_empty())
-                    .map_or_else(
-                        || format!("{}.html", embedded_data.subject),
-                        |n| {
-                            if n.to_ascii_lowercase().ends_with(".html") {
-                                n
-                            } else {
-                                format!("{n}.html")
-                            }
-                        },
-                    );
+                let name = filename.filter(|s| !s.trim().is_empty()).map_or_else(
+                    || format!("{}.html", embedded_data.subject),
+                    |n| {
+                        if n.to_ascii_lowercase().ends_with(".html") {
+                            n
+                        } else {
+                            format!("{n}.html")
+                        }
+                    },
+                );
                 (
                     Some(name),
                     Some("text/html".to_string()),
@@ -1266,7 +1271,10 @@ mod tests {
     #[test]
     fn test_decode_html_binary_utf8() {
         let html = b"<p>Hello</p>";
-        assert_eq!(decode_html_binary(html, None), Some("<p>Hello</p>".to_string()));
+        assert_eq!(
+            decode_html_binary(html, None),
+            Some("<p>Hello</p>".to_string())
+        );
     }
 
     #[test]

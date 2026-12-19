@@ -15,6 +15,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unit and integration coverage for grouping behavior, fallback derivation, singleton layout, and mixed datasets
 - Benchmark coverage for conversation-grouping overhead
 
+### Changed
+
+- Replace unmaintained `chrono` with `jiff` 1.x; upgrade `sha2` to 0.11 and `lol_html` to 3.0
+
+### Fixed
+
+- Sanitize exported `message.html` (strip active elements, `on*` handlers, dangerous URI schemes, and `<meta http-equiv="refresh">`; inject restrictive CSP; handle case-insensitive `<html`/`<!doctype` and `<body>` outside comments)
+- Reserve `message.html`, `metadata.txt`, and `headers.txt` in attachment planning, fix chained filename collisions, guard Windows reserved names, and cap filenames to 255 bytes
+- Fix `convert_rtf_tags_to_html` double-escaping and control-word parsing, mixed-case `cid:` normalization, and percent-encoding of rewritten inline attachment paths
+- Length-prefix fields in SHA-256 content-hash fallback and neutralize CSV formula injection using `csv::Writer`
+- Accept case-insensitive `.pst` extensions, apply normalized filter args, avoid sequence gaps for skipped drafts, record write errors in summary stats, guard negative `size_bytes`, and add `PidTagClientSubmitTime` and `Message-ID` header fallbacks
+- Bounds-check `compressed-rtf::decompress_rtf` to prevent panics and OOM on malformed RTF payloads
+
 ## [0.1.0] - 2025-02-06
 
 ### Added

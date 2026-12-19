@@ -36,10 +36,16 @@ const UNCOMPRESSED: u32 = 0x414C454D;
 
 pub fn decompress_rtf(data: &[u8]) -> Result<String> {
     let total_size = data.len();
-    let mut cursor = Cursor::new(&data[..16]);
+    let header = data.get(..16).ok_or_else(|| {
+        Error::IoError(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "compressed RTF header too short",
+        ))
+    })?;
+    let mut cursor = Cursor::new(header);
     let compressed_size = cursor.read_u32::<LittleEndian>()?;
 
-    if compressed_size as usize + size_of_val(&compressed_size) != total_size {
+    if (compressed_size as usize).checked_add(size_of_val(&compressed_size)) != Some(total_size) {
         return Err(Error::CompressedSizeMismatch(compressed_size));
     }
 
@@ -55,7 +61,12 @@ pub fn decompress_rtf(data: &[u8]) -> Result<String> {
             }
 
             let mut dictionary = TokenDictionary::default();
-            let mut output = Vec::with_capacity(raw_size as usize);
+            // Cap initial pre-allocation so a malformed raw_size header cannot trigger OOM.
+            const MAX_INITIAL_CAPACITY: usize = 64 * 1024 * 1024;
+            let initial_cap = (raw_size as usize)
+                .min(data.len().saturating_mul(16))
+                .min(MAX_INITIAL_CAPACITY);
+            let mut output = Vec::with_capacity(initial_cap);
 
             let mut cursor = Cursor::new(&data[16..]);
             'decompress: while let Ok(control) = cursor.read_u8() {
@@ -79,19 +90,42 @@ pub fn decompress_rtf(data: &[u8]) -> Result<String> {
 
             Ok(string_from_ascii(&output))
         }
-        UNCOMPRESSED => Ok(string_from_ascii(&data[16..raw_size as usize + 16])),
+        UNCOMPRESSED => {
+            let end = (raw_size as usize).checked_add(16).ok_or_else(|| {
+                Error::IoError(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "uncompressed RTF size overflow",
+                ))
+            })?;
+            let payload = data.get(16..end).ok_or_else(|| {
+                Error::IoError(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "uncompressed RTF payload truncated",
+                ))
+            })?;
+            Ok(string_from_ascii(payload))
+        }
         invalid => Err(Error::InvalidCompressionType(invalid)),
     }
 }
 
+/// Windows-1252 mapping for bytes `0x80..=0x9F` (undefined slots use `'\u{FFFD}'`).
+const CP1252_80_9F: [char; 32] = [
+    '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{FFFD}', '\u{017D}', '\u{FFFD}',
+    '\u{FFFD}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{FFFD}', '\u{017E}', '\u{0178}',
+];
+
 fn string_from_ascii(data: &[u8]) -> String {
-    let data: Vec<_> = data
-        .iter()
+    data.iter()
         .copied()
         .take_while(|b| *b != 0)
-        .map(u16::from)
-        .collect();
-    String::from_utf16_lossy(&data)
+        .map(|b| match b {
+            0x80..=0x9F => CP1252_80_9F[(b - 0x80) as usize],
+            other => char::from(other),
+        })
+        .collect()
 }
 
 fn convert_to_ascii(rtf: &str) -> Result<Vec<u8>> {
@@ -241,5 +275,44 @@ mod tests {
     fn test_compress_crossing_write_rtf() {
         let compressed = compress_rtf(UNCOMPRESSED_CROSSING_WRITE_RTF).unwrap();
         assert_eq!(&compressed, COMPRESSED_CROSSING_WRITE_RTF);
+    }
+
+    #[test]
+    fn test_decompress_short_header_returns_error() {
+        assert!(decompress_rtf(&[]).is_err());
+        assert!(decompress_rtf(&[0u8; 15]).is_err());
+    }
+
+    #[test]
+    fn test_decompress_truncated_uncompressed_returns_error() {
+        // compressed_size = 12 (total = 16), raw_size = 100 (exceeds buffer), COMPTYPE = UNCOMPRESSED
+        let mut data = Vec::new();
+        data.extend_from_slice(&12u32.to_le_bytes());
+        data.extend_from_slice(&100u32.to_le_bytes());
+        data.extend_from_slice(&UNCOMPRESSED.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        assert!(decompress_rtf(&data).is_err());
+    }
+
+    #[test]
+    fn test_decompress_huge_raw_size_does_not_oom() {
+        let payload = b"";
+        let compressed_size = (12 + payload.len()) as u32;
+        let crc = crc::calculate_crc(0, payload);
+        let mut data = Vec::new();
+        data.extend_from_slice(&compressed_size.to_le_bytes());
+        data.extend_from_slice(&u32::MAX.to_le_bytes());
+        data.extend_from_slice(&COMPRESSED.to_le_bytes());
+        data.extend_from_slice(&crc.to_le_bytes());
+        data.extend_from_slice(payload);
+        assert_eq!(decompress_rtf(&data).unwrap(), "");
+    }
+
+    #[test]
+    fn test_string_from_ascii_decodes_cp1252() {
+        assert_eq!(
+            string_from_ascii(&[0x93, b'h', b'i', 0x94, 0x97, 0x80]),
+            "\u{201C}hi\u{201D}\u{2014}\u{20AC}"
+        );
     }
 }

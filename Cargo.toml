@@ -8,7 +8,7 @@ compressed-rtf = { path = "crates/compressed-rtf" }
 [workspace.package]
 authors = ["Microsoft"]
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.88"
 repository = "https://github.com/microsoft/outlook-pst-rs"
 license = "MIT"
 keywords = ["win32", "outlook", "mapi"]
@@ -22,7 +22,7 @@ byteorder = "1"
 clap = { version = "4", features = ["derive"] }
 codepage-strings = "1"
 crossterm = "0.29"
-ratatui = "0.29"
+ratatui = "0.30"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = "0.3"

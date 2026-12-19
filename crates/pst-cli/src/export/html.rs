@@ -57,52 +57,129 @@ pub fn convert_to_html(
     Ok(r"<html><body><p>No message body available</p></body></html>".to_string())
 }
 
-/// Wrap HTML body with proper structure and encoding
+/// Wrap HTML body with proper structure, UTF-8 charset normalization, and sanitization
 #[allow(clippy::unnecessary_wraps)]
 fn wrap_html_body(html: &str, _charset: Option<&str>) -> Result<String> {
-    // Check if already wrapped in html tags
+    // Check if already wrapped in html tags (case-insensitive)
     let html_trimmed = html.trim();
-    if html_trimmed.starts_with("<html") || html_trimmed.starts_with("<!DOCTYPE") {
+    let lower_trimmed = html_trimmed.to_ascii_lowercase();
+    let structured = if lower_trimmed.starts_with("<html") || lower_trimmed.starts_with("<!doctype") {
         // Already properly structured HTML — normalize charset to UTF-8
         // so browsers don't misinterpret the (already UTF-8) Rust string.
-        Ok(normalize_charset_to_utf8(html))
+        html.to_string()
     } else {
         // Wrap in basic HTML structure
-        Ok(format!(
+        format!(
             r#"<html><head><meta charset="utf-8"></head><body>{html}</body></html>"#
-        ))
-    }
+        )
+    };
+    Ok(sanitize_and_normalize_html(&structured))
 }
 
-/// Rewrite charset declarations in existing HTML to UTF-8.
+/// Restrictive CSP injected into exported HTML to keep headless PDF rendering safe.
+const EXPORT_CSP: &str =
+    "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; font-src 'self' data:;";
+
+/// Return true if a URL attribute value uses a dangerous scheme for HTML/PDF rendering.
+fn is_dangerous_url(value: &str) -> bool {
+    let normalized: String = value
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    normalized.starts_with("javascript:")
+        || normalized.starts_with("vbscript:")
+        || normalized.starts_with("file:")
+}
+
+/// Sanitize untrusted email HTML for safe viewing and HTML-to-PDF rendering,
+/// and normalize charset declarations to UTF-8.
 ///
-/// Handles both forms:
-/// - `<meta charset="...">`
-/// - `<meta http-equiv="Content-Type" content="text/html; charset=...">`
-///
-/// Since Rust strings are always valid UTF-8, the in-memory content is
-/// already UTF-8 regardless of what the original email declared. This
-/// prevents browsers from misinterpreting the bytes.
-fn normalize_charset_to_utf8(html: &str) -> String {
+/// - Removes active/dangerous elements (`script`, `iframe`, `frame`, `frameset`,
+///   `object`, `embed`, `applet`, `base`, `form`).
+/// - Removes `<meta http-equiv="refresh">` and replaces any existing CSP with
+///   [`EXPORT_CSP`].
+/// - Normalizes `<meta charset>` and `<meta http-equiv="Content-Type">` to UTF-8.
+/// - Strips inline event handler attributes (`on*`).
+/// - Removes dangerous URI schemes (`javascript:`, `vbscript:`, `file:`).
+fn sanitize_and_normalize_html(html: &str) -> String {
     let mut output = Vec::with_capacity(html.len());
+    let mut csp_injected = false;
 
     let mut rewriter = HtmlRewriter::new(
-        Settings {
-            element_content_handlers: vec![element!("meta", |el| {
+        Settings::new()
+            .append_element_content_handler(element!(
+                "script, iframe, frame, frameset, object, embed, applet, base, form",
+                |el| {
+                    el.remove();
+                    Ok(())
+                }
+            ))
+            .append_element_content_handler(element!("meta", |el| {
                 // <meta charset="...">
                 if el.get_attribute("charset").is_some() {
                     el.set_attribute("charset", "utf-8").ok();
                 }
-                // <meta http-equiv="Content-Type" content="text/html; charset=...">
+                // <meta http-equiv="...">
                 if let Some(http_equiv) = el.get_attribute("http-equiv") {
                     if http_equiv.eq_ignore_ascii_case("Content-Type") {
                         el.set_attribute("content", "text/html; charset=utf-8").ok();
+                    } else if http_equiv.eq_ignore_ascii_case("refresh")
+                        || http_equiv.eq_ignore_ascii_case("Content-Security-Policy")
+                    {
+                        el.remove();
                     }
                 }
                 Ok(())
-            })],
-            ..Settings::new()
-        },
+            }))
+            .append_element_content_handler(element!("head", |el| {
+                if !csp_injected {
+                    csp_injected = true;
+                    el.prepend(
+                        &format!(
+                            r#"<meta http-equiv="Content-Security-Policy" content="{EXPORT_CSP}">"#
+                        ),
+                        lol_html::html_content::ContentType::Html,
+                    );
+                }
+                Ok(())
+            }))
+            .append_element_content_handler(element!("*", |el| {
+                // Strip inline event handlers (on*)
+                let to_remove: Vec<String> = el
+                    .attributes()
+                    .iter()
+                    .filter_map(|attr| {
+                        let name = attr.name();
+                        if name.len() > 2 && name.to_ascii_lowercase().starts_with("on") {
+                            Some(name)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for name in to_remove {
+                    el.remove_attribute(&name);
+                }
+
+                // Strip dangerous URI schemes on common URL attributes
+                for attr_name in &[
+                    "href",
+                    "src",
+                    "action",
+                    "formaction",
+                    "data",
+                    "poster",
+                    "xlink:href",
+                ] {
+                    if let Some(val) = el.get_attribute(attr_name) {
+                        if is_dangerous_url(&val) {
+                            el.remove_attribute(attr_name);
+                        }
+                    }
+                }
+                Ok(())
+            })),
         |chunk: &[u8]| {
             output.extend_from_slice(chunk);
         },
@@ -133,7 +210,8 @@ fn convert_rtf_to_html(rtf_data: &[u8], _charset: Option<&str>) -> Result<String
     ))
 }
 
-/// Convert common RTF tags to HTML equivalents
+/// Convert common RTF tags to HTML equivalents, escaping text content
+/// without escaping the generated HTML formatting tags.
 fn convert_rtf_tags_to_html(rtf: &str) -> String {
     let mut result = String::new();
     let mut chars = rtf.chars().peekable();
@@ -144,72 +222,91 @@ fn convert_rtf_tags_to_html(rtf: &str) -> String {
     while let Some(ch) = chars.next() {
         match ch {
             '\\' => {
-                // RTF control sequence
-                if let Some(&next_ch) = chars.peek() {
-                    match next_ch {
-                        'b' => {
-                            chars.next(); // consume 'b'
-                            if in_bold {
-                                result.push_str("</b>");
-                                in_bold = false;
-                            } else {
-                                result.push_str("<b>");
-                                in_bold = true;
-                            }
-                        }
-                        'i' => {
-                            chars.next(); // consume 'i'
-                            if in_italic {
-                                result.push_str("</i>");
-                                in_italic = false;
-                            } else {
-                                result.push_str("<i>");
-                                in_italic = true;
-                            }
-                        }
-                        'u' => {
-                            chars.next(); // consume 'u'
-                            if in_underline {
-                                result.push_str("</u>");
-                                in_underline = false;
-                            } else {
-                                result.push_str("<u>");
-                                in_underline = true;
-                            }
-                        }
-                        'p' => {
-                            // \par = paragraph break
-                            chars.next(); // consume 'p'
-                            chars.next(); // consume 'a'
-                            chars.next(); // consume 'r'
-                            result.push_str("</p><p>");
-                        }
-                        'n' if chars.clone().nth(1) == Some('l') => {
-                            // \nl = newline
-                            chars.next(); // consume 'n'
-                            chars.next(); // consume 'l'
-                            result.push_str("<br>");
-                        }
-                        _ => {
-                            // Skip other control sequences
-                            while let Some(&c) = chars.peek() {
-                                chars.next();
-                                if !c.is_alphanumeric() {
-                                    break;
-                                }
-                            }
-                        }
+                // RTF control symbol or control word
+                let Some(&next_ch) = chars.peek() else {
+                    break;
+                };
+                if !next_ch.is_ascii_alphabetic() {
+                    chars.next();
+                    // Escaped literal characters: \\, \{, \}
+                    if matches!(next_ch, '\\' | '{' | '}') {
+                        result.push_str(&html_escape::encode_text(&next_ch.to_string()));
+                    }
+                    continue;
+                }
+
+                // Read ASCII control word
+                let mut word = String::new();
+                while let Some(&c) = chars.peek() {
+                    if c.is_ascii_alphabetic() {
+                        word.push(c);
+                        chars.next();
+                    } else {
+                        break;
                     }
                 }
+
+                // Read optional numeric parameter (including optional leading '-')
+                let mut param = String::new();
+                if chars.peek() == Some(&'-') {
+                    param.push('-');
+                    chars.next();
+                }
+                while let Some(&c) = chars.peek() {
+                    if c.is_ascii_digit() {
+                        param.push(c);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+
+                // RTF consumes a single optional trailing space delimiter after control words
+                if chars.peek() == Some(&' ') {
+                    chars.next();
+                }
+
+                let turned_off = param == "0";
+                match word.as_str() {
+                    "b" => {
+                        if turned_off && in_bold {
+                            result.push_str("</b>");
+                            in_bold = false;
+                        } else if !turned_off && !in_bold {
+                            result.push_str("<b>");
+                            in_bold = true;
+                        }
+                    }
+                    "i" => {
+                        if turned_off && in_italic {
+                            result.push_str("</i>");
+                            in_italic = false;
+                        } else if !turned_off && !in_italic {
+                            result.push_str("<i>");
+                            in_italic = true;
+                        }
+                    }
+                    "u" => {
+                        if turned_off && in_underline {
+                            result.push_str("</u>");
+                            in_underline = false;
+                        } else if !turned_off && !in_underline {
+                            result.push_str("<u>");
+                            in_underline = true;
+                        }
+                    }
+                    "par" => result.push_str("</p><p>"),
+                    "line" | "nl" => result.push_str("<br>"),
+                    "tab" => result.push('\t'),
+                    _ => {} // Ignore unsupported RTF control words
+                }
             }
-            '{' | '}' | '\n' | '\r' => {
-                // Skip RTF group delimiters and formatting newlines
+            '{' | '}' | '\n' | '\r' | '\0' => {
+                // Skip RTF group delimiters, formatting newlines, and NUL bytes
             }
             _ => {
-                // Regular text
-                if ch != '\0' {
-                    result.push(ch);
-                }
+                let mut buf = [0u8; 4];
+                result.push_str(&html_escape::encode_text(ch.encode_utf8(&mut buf)));
             }
         }
     }
@@ -225,7 +322,7 @@ fn convert_rtf_tags_to_html(rtf: &str) -> String {
         result.push_str("</u>");
     }
 
-    html_escape::encode_text(&result).to_string()
+    result
 }
 
 /// Wrap plain text body with HTML formatting
@@ -292,13 +389,10 @@ fn strip_hidden_elements(html: &str) -> String {
     let mut output = Vec::with_capacity(html.len());
 
     let mut rewriter = HtmlRewriter::new(
-        Settings {
-            element_content_handlers: vec![element!("script, style", |el| {
-                el.remove();
-                Ok(())
-            })],
-            ..Settings::new()
-        },
+        Settings::new().append_element_content_handler(element!("script, style", |el| {
+            el.remove();
+            Ok(())
+        })),
         |chunk: &[u8]| {
             output.extend_from_slice(chunk);
         },
@@ -315,19 +409,16 @@ fn collect_text_nodes(html: &str) -> String {
     let mut visible = String::with_capacity(html.len() / 2);
 
     let mut rewriter = HtmlRewriter::new(
-        Settings {
-            element_content_handlers: vec![text!("*", |t| {
-                let chunk = t.as_str();
-                if !chunk.trim().is_empty() {
-                    if !visible.is_empty() && !visible.ends_with(' ') {
-                        visible.push(' ');
-                    }
-                    visible.push_str(chunk);
+        Settings::new().append_element_content_handler(text!("*", |t| {
+            let chunk = t.as_str();
+            if !chunk.trim().is_empty() {
+                if !visible.is_empty() && !visible.ends_with(' ') {
+                    visible.push(' ');
                 }
-                Ok(())
-            })],
-            ..Settings::new()
-        },
+                visible.push_str(chunk);
+            }
+            Ok(())
+        })),
         |_output: &[u8]| {},
     );
 
@@ -380,14 +471,34 @@ pub fn classify_reference(value: &str) -> InlineReferenceKind {
 /// attachment plan's `content_id_keys`.
 #[must_use]
 pub fn normalize_cid_key(value: &str) -> String {
-    value
-        .trim()
-        .trim_start_matches("cid:")
-        .trim_start_matches("CID:")
+    let trimmed = value.trim();
+    let without_scheme = if trimmed
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("cid:"))
+    {
+        &trimmed[4..]
+    } else {
+        trimmed
+    };
+    without_scheme
         .trim()
         .trim_start_matches('<')
         .trim_end_matches('>')
         .to_lowercase()
+}
+
+/// Percent-encode a relative local filename for safe use in HTML `src`/`href` attributes.
+fn percent_encode_relative_path(path: &str) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
 }
 
 /// Normalize a content-location reference value into a lookup key.
@@ -466,25 +577,22 @@ pub fn rewrite_inline_references(html: &str, plan_entries: &[AttachmentExportPla
     let mut output = Vec::with_capacity(html.len());
 
     let mut rewriter = HtmlRewriter::new(
-        Settings {
-            element_content_handlers: vec![element!("*", |el| {
-                for attr_name in &["src", "href"] {
-                    if let Some(value) = el.get_attribute(attr_name) {
-                        let kind = classify_reference(&value);
-                        if kind == InlineReferenceKind::Other {
-                            continue;
-                        }
-                        if let Some(plan_idx) = resolve_reference(&value, kind, &cid_map, &loc_map)
-                        {
-                            el.set_attribute(attr_name, &plan_entries[plan_idx].relative_path)
-                                .ok();
-                        }
+        Settings::new().append_element_content_handler(element!("*", |el| {
+            for attr_name in &["src", "href"] {
+                if let Some(value) = el.get_attribute(attr_name) {
+                    let kind = classify_reference(&value);
+                    if kind == InlineReferenceKind::Other {
+                        continue;
+                    }
+                    if let Some(plan_idx) = resolve_reference(&value, kind, &cid_map, &loc_map) {
+                        let encoded_path =
+                            percent_encode_relative_path(&plan_entries[plan_idx].relative_path);
+                        el.set_attribute(attr_name, &encoded_path).ok();
                     }
                 }
-                Ok(())
-            })],
-            ..Settings::new()
-        },
+            }
+            Ok(())
+        })),
         |chunk: &[u8]| {
             output.extend_from_slice(chunk);
         },
@@ -530,5 +638,47 @@ mod tests {
         let html = "<html><body>HTML content</body></html>";
         let result = convert_to_html(Some(html), None, None, None).unwrap();
         assert!(result.contains("HTML content"));
+    }
+
+    #[test]
+    fn test_html_sanitization_strips_scripts_handlers_and_dangerous_urls() {
+        let dirty = r#"<HTML><head><meta http-equiv="refresh" content="0;url=https://evil.test"></head><body><script>alert(1)</script><iframe src="https://evil.test"></iframe><img src="file:///etc/passwd" onerror="alert(2)"><a href="javascript:alert(3)">click</a><p>Safe</p></body></HTML>"#;
+        let result = convert_to_html(Some(dirty), None, None, None).unwrap();
+        assert!(result.contains("Content-Security-Policy"));
+        assert!(!result.to_ascii_lowercase().contains("<script"));
+        assert!(!result.to_ascii_lowercase().contains("<iframe"));
+        assert!(!result.to_ascii_lowercase().contains("onerror"));
+        assert!(!result.to_ascii_lowercase().contains("javascript:"));
+        assert!(!result.to_ascii_lowercase().contains("file:///etc/passwd"));
+        assert!(!result.to_ascii_lowercase().contains("http-equiv=\"refresh\""));
+        assert!(result.contains("Safe"));
+        assert_eq!(result.to_ascii_lowercase().matches("<html").count(), 1);
+    }
+
+    #[test]
+    fn test_rtf_tags_not_double_escaped() {
+        let html = convert_rtf_tags_to_html(r"{\rtf1\plain \b Bold\b0  and <tag>\par Next}");
+        assert!(html.contains("<b>Bold</b>"));
+        assert!(html.contains("&lt;tag&gt;"));
+        assert!(html.contains("</p><p>"));
+        assert!(!html.contains("&lt;b&gt;"));
+    }
+
+    #[test]
+    fn test_normalize_cid_key_mixed_case() {
+        assert_eq!(normalize_cid_key("Cid:<IMG001@Example.COM>"), "img001@example.com");
+    }
+
+    #[test]
+    fn test_rewrite_inline_references_percent_encodes_filename() {
+        let entries = vec![AttachmentExportPlanEntry {
+            attachment_index: 0,
+            resolved_filename: "my image #1.png".to_string(),
+            relative_path: "my image #1.png".to_string(),
+            content_id_keys: vec!["img1".to_string()],
+            content_location_keys: vec![],
+        }];
+        let rewritten = rewrite_inline_references(r#"<img src="cid:img1">"#, &entries);
+        assert!(rewritten.contains("src=\"my%20image%20%231.png\""), "got: {rewritten}");
     }
 }

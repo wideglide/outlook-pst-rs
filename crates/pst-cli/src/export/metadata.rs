@@ -137,8 +137,65 @@ pub fn write_metadata_file(output_path: &Path, metadata_content: &str) -> Result
     })
 }
 
+/// Check whether a filename stem matches a Windows reserved device name.
+fn is_windows_reserved_name(filename: &str) -> bool {
+    let stem = filename.split('.').next().unwrap_or(filename);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Truncate a filename to at most `max_bytes` UTF-8 bytes while trying to preserve its extension.
+fn truncate_filename_bytes(filename: &str, max_bytes: usize) -> String {
+    if filename.len() <= max_bytes {
+        return filename.to_string();
+    }
+
+    if let Some(dot_pos) = filename.rfind('.') {
+        let ext = &filename[dot_pos..];
+        if ext.len() < max_bytes / 2 {
+            let max_stem = max_bytes - ext.len();
+            let mut stem_end = max_stem;
+            while stem_end > 0 && !filename.is_char_boundary(stem_end) {
+                stem_end -= 1;
+            }
+            return format!("{}{}", &filename[..stem_end], ext);
+        }
+    }
+
+    let mut end = max_bytes;
+    while end > 0 && !filename.is_char_boundary(end) {
+        end -= 1;
+    }
+    filename[..end].to_string()
+}
+
 /// Sanitize filename for filesystem safety
-/// Replaces unsafe characters with underscores
+/// Replaces unsafe characters with underscores, guards Windows reserved names,
+/// and caps filename length to 255 UTF-8 bytes.
 #[must_use]
 pub fn sanitize_filename(filename: &str) -> String {
     let mut sanitized = String::new();
@@ -165,10 +222,14 @@ pub fn sanitize_filename(filename: &str) -> String {
 
     // If empty after sanitization, use default name
     if sanitized.is_empty() {
-        sanitized = "attachment".to_string();
+        return "attachment".to_string();
     }
 
-    sanitized
+    if is_windows_reserved_name(&sanitized) {
+        sanitized = format!("_{sanitized}");
+    }
+
+    truncate_filename_bytes(&sanitized, 255)
 }
 
 #[cfg(test)]
@@ -201,5 +262,15 @@ mod tests {
     fn test_sanitize_filename_empty() {
         assert_eq!(sanitize_filename(""), "attachment");
         assert_eq!(sanitize_filename("   "), "attachment");
+    }
+
+    #[test]
+    fn test_sanitize_filename_windows_reserved_and_length() {
+        assert_eq!(sanitize_filename("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_filename("nul"), "_nul");
+        let long = format!("{}.pdf", "a".repeat(300));
+        let sanitized = sanitize_filename(&long);
+        assert!(sanitized.len() <= 255);
+        assert!(sanitized.ends_with(".pdf"));
     }
 }

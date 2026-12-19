@@ -5,7 +5,7 @@
 use super::html::convert_to_html;
 use super::metadata::{format_metadata, sanitize_filename};
 use crate::error::Result;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
@@ -90,30 +90,45 @@ pub struct AttachmentExportPlanEntry {
     pub content_location_keys: Vec<String>,
 }
 
+/// Export filenames that attachments must never overwrite.
+const RESERVED_EXPORT_FILENAMES: &[&str] = &["message.html", "metadata.txt", "headers.txt"];
+
 /// Build a deterministic attachment export plan from a message's attachments.
 ///
-/// Applies filename sanitization and collision resolution identically to the
-/// logic previously only inside `write_attachments`, so HTML rewriting can
-/// discover the final filenames before any file is written.
+/// Applies filename sanitization, reserves core export filenames
+/// (`message.html`, `metadata.txt`, `headers.txt`), and resolves collisions
+/// case-insensitively with numeric suffixes so HTML rewriting and file output
+/// always agree on unique filenames.
 #[must_use]
 pub fn build_attachment_plan(attachments: &[Attachment]) -> AttachmentExportPlan {
     let mut entries = Vec::with_capacity(attachments.len());
-    let mut used_filenames: HashMap<String, u32> = HashMap::new();
+    let mut used_filenames: HashSet<String> = RESERVED_EXPORT_FILENAMES
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
 
     for (idx, attachment) in attachments.iter().enumerate() {
-        let mut filename = sanitize_filename(&attachment.filename);
+        let base_filename = sanitize_filename(&attachment.filename);
+        let mut filename = base_filename.clone();
 
-        // Handle filename collisions by adding numeric suffix
-        if let Some(count) = used_filenames.get_mut(&filename) {
-            *count += 1;
-            if let Some(dot_pos) = filename.rfind('.') {
-                let (name, ext) = filename.split_at(dot_pos);
-                filename = format!("{name}_{count}{ext}");
-            } else {
-                filename = format!("{filename}_{count}");
+        // Loop until we find a truly unused filename (case-insensitive for macOS/Windows).
+        if used_filenames.contains(&filename.to_ascii_lowercase()) {
+            let mut count: u32 = 2;
+            loop {
+                let candidate = if let Some(dot_pos) = base_filename.rfind('.') {
+                    let (name, ext) = base_filename.split_at(dot_pos);
+                    format!("{name}_{count}{ext}")
+                } else {
+                    format!("{base_filename}_{count}")
+                };
+                if !used_filenames.contains(&candidate.to_ascii_lowercase()) {
+                    filename = candidate;
+                    break;
+                }
+                count += 1;
             }
         }
-        used_filenames.insert(filename.clone(), 1);
+        used_filenames.insert(filename.to_ascii_lowercase());
 
         let relative_path = filename.clone();
 
@@ -220,27 +235,7 @@ impl MessageExporter {
             ))
         })?;
 
-        // Convert body to HTML
-        let body_html = convert_to_html(
-            message.body_html.as_deref(),
-            message.body_rtf.as_deref(),
-            message.body_plain.as_deref(),
-            None,
-        )
-        .unwrap_or_else(|_| {
-            r"<html><body><p>Error converting message body</p></body></html>".to_string()
-        });
-
-        // Rewrite inline references when an attachment plan is available
-        let body_html = match attachment_plan {
-            Some(plan) if !plan.entries.is_empty() => {
-                super::html::rewrite_inline_references(&body_html, &plan.entries)
-            }
-            _ => body_html,
-        };
-
-        // Build email header block
-        let html_content = inject_message_header(&body_html, message);
+        let html_content = render_message_html(message, attachment_plan);
 
         // Write message.html file
         let html_path = message_dir.join("message.html");
@@ -370,6 +365,32 @@ impl MessageExporter {
     }
 }
 
+/// Render a [`MessageData`] value into a complete, sanitized HTML document
+/// with its metadata header block injected.
+pub(crate) fn render_message_html(
+    message: &MessageData,
+    attachment_plan: Option<&AttachmentExportPlan>,
+) -> String {
+    let body_html = convert_to_html(
+        message.body_html.as_deref(),
+        message.body_rtf.as_deref(),
+        message.body_plain.as_deref(),
+        None,
+    )
+    .unwrap_or_else(|_| {
+        r"<html><body><p>Error converting message body</p></body></html>".to_string()
+    });
+
+    let body_html = match attachment_plan {
+        Some(plan) if !plan.entries.is_empty() => {
+            super::html::rewrite_inline_references(&body_html, &plan.entries)
+        }
+        _ => body_html,
+    };
+
+    inject_message_header(&body_html, message)
+}
+
 /// Build an HTML header block with message metadata and inject it after `<body>`.
 fn inject_message_header(html: &str, message: &MessageData) -> String {
     use html_escape::encode_text;
@@ -409,17 +430,31 @@ fn inject_message_header(html: &str, message: &MessageData) -> String {
 
     header.push_str("</div>\n");
 
-    // Insert after <body> tag (case-insensitive search)
-    let lower = html.to_ascii_lowercase();
-    if let Some(pos) = lower.find("<body") {
-        // Find the closing '>' of the <body ...> tag
-        if let Some(end) = html[pos..].find('>') {
-            let insert_at = pos + end + 1;
-            let mut result = String::with_capacity(html.len() + header.len());
-            result.push_str(&html[..insert_at]);
-            result.push('\n');
-            result.push_str(&header);
-            result.push_str(&html[insert_at..]);
+    // Insert as the first child of the real <body> element via lol_html so
+    // occurrences of "<body" inside comments or scripts are ignored.
+    let mut injected = false;
+    let mut output = Vec::with_capacity(html.len() + header.len());
+    let mut rewriter = lol_html::HtmlRewriter::new(
+        lol_html::Settings::new().append_element_content_handler(lol_html::element!(
+            "body",
+            |el| {
+                if !injected {
+                    injected = true;
+                    el.prepend(&header, lol_html::html_content::ContentType::Html);
+                }
+                Ok(())
+            }
+        )),
+        |chunk: &[u8]| {
+            output.extend_from_slice(chunk);
+        },
+    );
+
+    let _ = rewriter.write(html.as_bytes());
+    let _ = rewriter.end();
+
+    if injected {
+        if let Ok(result) = String::from_utf8(output) {
             return result;
         }
     }
@@ -492,5 +527,39 @@ mod tests {
         let content = fs::read_to_string(&metadata_path).unwrap();
         assert!(content.contains("Test Message"));
         assert!(content.contains("keyword1"));
+    }
+
+    #[test]
+    fn test_build_attachment_plan_reserves_core_filenames_and_handles_chains() {
+        let make = |name: &str| Attachment {
+            filename: name.to_string(),
+            data: vec![1],
+            content_type: None,
+            content_id: None,
+            content_location: None,
+        };
+        let attachments = vec![
+            make("message.html"),
+            make("doc_2.pdf"),
+            make("doc.pdf"),
+            make("doc.pdf"),
+        ];
+        let plan = build_attachment_plan(&attachments);
+        let names: Vec<&str> = plan
+            .entries
+            .iter()
+            .map(|e| e.resolved_filename.as_str())
+            .collect();
+        assert_eq!(names, vec!["message_2.html", "doc_2.pdf", "doc.pdf", "doc_3.pdf"]);
+    }
+
+    #[test]
+    fn test_inject_message_header_ignores_commented_body_tag() {
+        let html = "<html><!-- <body>fake</body> --><body><p>Real</p></body></html>";
+        let msg = MessageData::example();
+        let injected = inject_message_header(html, &msg);
+        let comment_end = injected.find("-->").unwrap();
+        let header_pos = injected.find("<b>Subject:</b>").unwrap();
+        assert!(header_pos > comment_end, "header injected inside comment: {injected}");
     }
 }

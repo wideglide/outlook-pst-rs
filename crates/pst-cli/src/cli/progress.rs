@@ -55,6 +55,12 @@ impl ProgressReporter {
         self.include_drafts_in_export = include;
     }
 
+    /// Whether quiet mode is enabled.
+    #[must_use]
+    pub fn is_quiet(&self) -> bool {
+        self.quiet
+    }
+
     /// Update progress indicator (prints to stderr)
     pub fn update_progress(&self, current: usize, total: usize) {
         if self.quiet {

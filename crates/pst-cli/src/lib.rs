@@ -49,9 +49,9 @@ impl PstFileSource {
             ));
         }
 
-        // Check file extension (case-sensitive on Linux/macOS)
+        // Check file extension (case-insensitive to support .PST exports from Purview)
         if let Some(ext) = self.path.extension() {
-            if ext != "pst" {
+            if !ext.eq_ignore_ascii_case("pst") {
                 return Err(error::Error::pst_invalid(
                     self.path.clone(),
                     format!(

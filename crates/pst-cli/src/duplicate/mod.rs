@@ -13,6 +13,8 @@ use std::collections::HashMap;
 pub struct DuplicateTracker {
     /// Map of message identifiers (Message-ID or content hash) to sequence number
     seen: HashMap<String, u32>,
+    /// Total number of duplicate messages detected
+    duplicates: usize,
 }
 
 impl DuplicateTracker {
@@ -27,6 +29,7 @@ impl DuplicateTracker {
     pub fn check_and_record(&mut self, identifier: &str, sequence: u32) -> (bool, Option<u32>) {
         if let Some(&first_seq) = self.seen.get(identifier) {
             // Duplicate found
+            self.duplicates += 1;
             (true, Some(first_seq))
         } else {
             // First occurrence
@@ -44,9 +47,7 @@ impl DuplicateTracker {
     /// Get total number of duplicates found
     #[must_use]
     pub fn duplicate_count(&self) -> usize {
-        // This is tracked by the caller since we don't store duplicate count internally
-        // This method exists for API completeness
-        0
+        self.duplicates
     }
 }
 
@@ -124,5 +125,6 @@ mod tests {
         assert_eq!(first_seq, Some(1));
 
         assert_eq!(tracker.unique_count(), 2);
+        assert_eq!(tracker.duplicate_count(), 1);
     }
 }

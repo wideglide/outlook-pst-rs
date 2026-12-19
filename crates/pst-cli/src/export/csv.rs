@@ -4,12 +4,12 @@
 
 use crate::error::Result;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::BufWriter;
 use std::path::Path;
 
 /// CSV exporter managing spreadsheet generation
 pub struct CsvExporter {
-    writer: BufWriter<File>,
+    writer: csv::Writer<BufWriter<File>>,
     rows_written: usize,
 }
 
@@ -63,7 +63,7 @@ impl CsvExporter {
     /// Returns an error if the output file cannot be created.
     pub fn new(path: impl AsRef<Path>) -> Result<Self> {
         let file = File::create(path)?;
-        let writer = BufWriter::new(file);
+        let writer = csv::Writer::from_writer(BufWriter::new(file));
         Ok(Self {
             writer,
             rows_written: 0,
@@ -76,10 +76,24 @@ impl CsvExporter {
     ///
     /// Returns an error on I/O failure when writing to the underlying file.
     pub fn write_header(&mut self) -> Result<()> {
-        writeln!(
-            self.writer,
-            "SequenceNumber,Subject,From,To,Date,MessageId,IsDuplicate,KeywordCount,EmailMatchCount,Size,AttachmentCount,ConvNumber,PST-StoreName,Error"
-        )?;
+        self.writer
+            .write_record([
+                "SequenceNumber",
+                "Subject",
+                "From",
+                "To",
+                "Date",
+                "MessageId",
+                "IsDuplicate",
+                "KeywordCount",
+                "EmailMatchCount",
+                "Size",
+                "AttachmentCount",
+                "ConvNumber",
+                "PST-StoreName",
+                "Error",
+            ])
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         Ok(())
     }
 
@@ -89,24 +103,38 @@ impl CsvExporter {
     ///
     /// Returns an error on I/O failure when writing to the underlying file.
     pub fn write_row(&mut self, row: &CsvRow) -> Result<()> {
-        let line = format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
-            row.sequence_number,
-            escape_csv_field(&row.subject),
-            escape_csv_field(&row.from),
-            escape_csv_field(&row.to),
-            escape_csv_field(&row.date),
-            escape_csv_field(&row.message_id),
-            row.is_duplicate,
-            row.keyword_count,
-            row.email_match_count,
-            row.size,
-            row.attachment_count,
-            &row.conv_number,
-            escape_csv_field(&row.pst_store_name),
-            row.error
-        );
-        writeln!(self.writer, "{line}")?;
+        let seq = row.sequence_number.to_string();
+        let subject = neutralize_csv_formula(&row.subject);
+        let from = neutralize_csv_formula(&row.from);
+        let to = neutralize_csv_formula(&row.to);
+        let date = neutralize_csv_formula(&row.date);
+        let message_id = neutralize_csv_formula(&row.message_id);
+        let is_dup = row.is_duplicate.to_string();
+        let kw_count = row.keyword_count.to_string();
+        let em_count = row.email_match_count.to_string();
+        let size = row.size.to_string();
+        let att_count = row.attachment_count.to_string();
+        let pst_store_name = neutralize_csv_formula(&row.pst_store_name);
+        let error = row.error.to_string();
+
+        self.writer
+            .write_record([
+                seq.as_str(),
+                subject.as_ref(),
+                from.as_ref(),
+                to.as_ref(),
+                date.as_ref(),
+                message_id.as_ref(),
+                is_dup.as_str(),
+                kw_count.as_str(),
+                em_count.as_str(),
+                size.as_str(),
+                att_count.as_str(),
+                row.conv_number.as_str(),
+                pst_store_name.as_ref(),
+                error.as_str(),
+            ])
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         self.rows_written += 1;
         Ok(())
     }
@@ -128,23 +156,12 @@ impl CsvExporter {
     }
 }
 
-/// Escape a field for CSV format
-///
-/// Rules:
-/// - If field contains comma, quote, or newline, wrap in quotes
-/// - If field contains quotes, double them and wrap in quotes
-/// - Otherwise, use field as-is
-fn escape_csv_field(field: &str) -> String {
-    // Check if escaping is needed
-    let needs_quoting =
-        field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r');
-
-    if needs_quoting {
-        // Escape quotes by doubling them
-        let escaped = field.replace('"', "\"\"");
-        format!("\"{escaped}\"")
+/// Neutralize spreadsheet formula injection by prefixing risky leading characters with `'`.
+fn neutralize_csv_formula(field: &str) -> std::borrow::Cow<'_, str> {
+    if field.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        std::borrow::Cow::Owned(format!("'{field}"))
     } else {
-        field.to_string()
+        std::borrow::Cow::Borrowed(field)
     }
 }
 
@@ -153,43 +170,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_escape_csv_field_simple() {
-        assert_eq!(escape_csv_field("simple text"), "simple text");
-    }
-
-    #[test]
-    fn test_escape_csv_field_with_comma() {
-        assert_eq!(escape_csv_field("Hello, World"), "\"Hello, World\"");
-    }
-
-    #[test]
-    fn test_escape_csv_field_with_quotes() {
-        assert_eq!(
-            escape_csv_field("He said \"hello\""),
-            "\"He said \"\"hello\"\"\""
-        );
-    }
-
-    #[test]
-    fn test_escape_csv_field_with_newline() {
-        assert_eq!(escape_csv_field("Line 1\nLine 2"), "\"Line 1\nLine 2\"");
-    }
-
-    #[test]
-    fn test_escape_csv_field_with_carriage_return() {
-        assert_eq!(escape_csv_field("Line 1\r\nLine 2"), "\"Line 1\r\nLine 2\"");
-    }
-
-    #[test]
-    fn test_escape_csv_field_empty() {
-        assert_eq!(escape_csv_field(""), "");
-    }
-
-    #[test]
-    fn test_escape_csv_field_multiple_special_chars() {
-        assert_eq!(
-            escape_csv_field("Test, \"quoted\", value\nwith newline"),
-            "\"Test, \"\"quoted\"\", value\nwith newline\""
-        );
+    fn test_neutralize_csv_formula() {
+        assert_eq!(neutralize_csv_formula("normal"), "normal");
+        assert_eq!(neutralize_csv_formula("=cmd|'/C calc'!A0"), "'=cmd|'/C calc'!A0");
+        assert_eq!(neutralize_csv_formula("+123"), "'+123");
+        assert_eq!(neutralize_csv_formula("-123"), "'-123");
+        assert_eq!(neutralize_csv_formula("@SUM(A1)"), "'@SUM(A1)");
     }
 }

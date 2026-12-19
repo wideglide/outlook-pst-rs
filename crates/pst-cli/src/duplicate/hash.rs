@@ -1,9 +1,11 @@
 //! Content hash generation for duplicate detection fallback
 
 use sha2::{Digest, Sha256};
+use std::fmt::Write;
 
 /// Generate SHA-256 content hash from message fields
-/// Used as fallback identifier when Message-ID is missing
+/// Used as fallback identifier when Message-ID is missing.
+/// Each field is length-prefixed so boundary shifts cannot collide.
 #[must_use]
 pub fn generate_content_hash(
     subject: Option<&str>,
@@ -13,14 +15,19 @@ pub fn generate_content_hash(
 ) -> String {
     let mut hasher = Sha256::new();
 
-    // Concatenate fields (use empty string if None)
-    hasher.update(subject.unwrap_or("").as_bytes());
-    hasher.update(date.unwrap_or("").as_bytes());
-    hasher.update(from.unwrap_or("").as_bytes());
-    hasher.update(body.unwrap_or("").as_bytes());
+    for field in [subject, date, from, body] {
+        let bytes = field.unwrap_or("").as_bytes();
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
 
-    // Return hex-encoded hash
-    format!("{:x}", hasher.finalize())
+    // Return lowercase hex-encoded hash
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 #[cfg(test)]
@@ -68,5 +75,12 @@ mod tests {
 
         // Should not panic, should produce valid hash
         assert_eq!(hash.len(), 64);
+    }
+
+    #[test]
+    fn test_content_hash_length_prefix_prevents_boundary_collision() {
+        let hash1 = generate_content_hash(Some("ab"), Some("c"), Some(""), Some(""));
+        let hash2 = generate_content_hash(Some("a"), Some("bc"), Some(""), Some(""));
+        assert_ne!(hash1, hash2);
     }
 }

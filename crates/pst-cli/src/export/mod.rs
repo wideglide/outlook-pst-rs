@@ -14,7 +14,7 @@ use crate::export::csv::{CsvExporter, CsvRow};
 use crate::export::exporter::{Attachment, MessageData};
 use crate::filter::email::EmailMatcher;
 use crate::filter::keyword::KeywordMatcher;
-use chrono::TimeZone;
+use jiff::Timestamp;
 use outlook_pst::ltp::prop_context::PropertyValue;
 use outlook_pst::messaging::folder::Folder;
 use outlook_pst::messaging::message::Message;
@@ -59,8 +59,8 @@ trait PropertyValueExt {
     fn as_binary(&self) -> Option<Vec<u8>>;
     /// Extract an i32 from an Integer32 variant.
     fn as_i32(&self) -> Option<i32>;
-    /// Extract a string, also accepting Binary (interpreted as UTF-8).
-    fn as_string_or_binary_utf8(&self) -> Option<String>;
+    /// Extract a string, also accepting Binary (interpreted using codepage, UTF-16, or CP-1252 fallback).
+    fn as_string_or_binary_html(&self, codepage: Option<i32>) -> Option<String>;
 }
 
 impl PropertyValueExt for PropertyValue {
@@ -86,26 +86,72 @@ impl PropertyValueExt for PropertyValue {
         }
     }
 
-    fn as_string_or_binary_utf8(&self) -> Option<String> {
+    fn as_string_or_binary_html(&self, codepage: Option<i32>) -> Option<String> {
         match self {
             PropertyValue::String8(s) => Some(s.to_string()),
             PropertyValue::Unicode(s) => Some(s.to_string()),
-            PropertyValue::Binary(b) => decode_html_binary(b.buffer()),
+            PropertyValue::Binary(b) => decode_html_binary(b.buffer(), codepage),
             _ => None,
         }
     }
 }
 
-fn decode_html_binary(bytes: &[u8]) -> Option<String> {
+/// Map common Windows/MAPI `PidTagInternetCodepage` values to `encoding_rs` encodings.
+fn encoding_for_codepage(codepage: i32) -> Option<&'static encoding_rs::Encoding> {
+    match codepage {
+        65001 => Some(encoding_rs::UTF_8),
+        1200 => Some(encoding_rs::UTF_16LE),
+        1201 => Some(encoding_rs::UTF_16BE),
+        1250 => Some(encoding_rs::WINDOWS_1250),
+        1251 => Some(encoding_rs::WINDOWS_1251),
+        1252 | 28591 => Some(encoding_rs::WINDOWS_1252),
+        1253 => Some(encoding_rs::WINDOWS_1253),
+        1254 => Some(encoding_rs::WINDOWS_1254),
+        1255 => Some(encoding_rs::WINDOWS_1255),
+        1256 => Some(encoding_rs::WINDOWS_1256),
+        1257 => Some(encoding_rs::WINDOWS_1257),
+        1258 => Some(encoding_rs::WINDOWS_1258),
+        28592 => Some(encoding_rs::ISO_8859_2),
+        28593 => Some(encoding_rs::ISO_8859_3),
+        28594 => Some(encoding_rs::ISO_8859_4),
+        28595 => Some(encoding_rs::ISO_8859_5),
+        28596 => Some(encoding_rs::ISO_8859_6),
+        28597 => Some(encoding_rs::ISO_8859_7),
+        28598 => Some(encoding_rs::ISO_8859_8),
+        28605 => Some(encoding_rs::ISO_8859_15),
+        932 => Some(encoding_rs::SHIFT_JIS),
+        936 => Some(encoding_rs::GBK),
+        949 => Some(encoding_rs::EUC_KR),
+        950 => Some(encoding_rs::BIG5),
+        20866 => Some(encoding_rs::KOI8_R),
+        21866 => Some(encoding_rs::KOI8_U),
+        _ => None,
+    }
+}
+
+/// Sniff a `charset=...` declaration from raw HTML bytes (ASCII case-insensitive).
+fn sniff_html_meta_encoding(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    let head_len = bytes.len().min(2048);
+    let head = String::from_utf8_lossy(&bytes[..head_len]).to_ascii_lowercase();
+    let idx = head.find("charset=")?;
+    let rest = head[idx + 8..].trim_start();
+    let rest = rest.trim_start_matches(['"', '\'']);
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .unwrap_or(rest.len());
+    let label = &rest[..end];
+    if label.is_empty() {
+        return None;
+    }
+    encoding_rs::Encoding::for_label(label.as_bytes())
+}
+
+fn decode_html_binary(bytes: &[u8], codepage: Option<i32>) -> Option<String> {
     if bytes.is_empty() {
         return None;
     }
 
-    if let Ok(s) = String::from_utf8(bytes.to_vec()) {
-        return Some(s.trim_end_matches('\0').to_string());
-    }
-
-    // Handle UTF-16 with BOM
+    // Handle UTF-16 with BOM first
     if bytes.len() >= 2 {
         if bytes[0] == 0xFF && bytes[1] == 0xFE {
             return Some(decode_utf16le_without_bom(&bytes[2..]));
@@ -113,6 +159,10 @@ fn decode_html_binary(bytes: &[u8]) -> Option<String> {
         if bytes[0] == 0xFE && bytes[1] == 0xFF {
             return Some(decode_utf16be_without_bom(&bytes[2..]));
         }
+    }
+
+    if let Ok(s) = String::from_utf8(bytes.to_vec()) {
+        return Some(s.trim_end_matches('\0').to_string());
     }
 
     // Heuristic UTF-16 detection for BOM-less content
@@ -129,8 +179,12 @@ fn decode_html_binary(bytes: &[u8]) -> Option<String> {
         }
     }
 
-    // MAPI HTML body payloads are frequently ANSI codepage bytes; use CP-1252 fallback.
-    let (decoded, _, _) = encoding_rs::WINDOWS_1252.decode(bytes);
+    // Prefer declared PidTagInternetCodepage, then HTML <meta charset>, then Windows-1252.
+    let encoding = codepage
+        .and_then(encoding_for_codepage)
+        .or_else(|| sniff_html_meta_encoding(bytes))
+        .unwrap_or(encoding_rs::WINDOWS_1252);
+    let (decoded, _, _) = encoding.decode(bytes);
     Some(decoded.trim_end_matches('\0').to_string())
 }
 
@@ -153,12 +207,19 @@ fn filetime_to_rfc3339(filetime: i64) -> Option<String> {
     let unix_100ns = filetime.checked_sub(WINDOWS_TO_UNIX_EPOCH_100NS)?;
     let seconds = unix_100ns.div_euclid(HUNDRED_NS_PER_SECOND);
     let sub_second_100ns = unix_100ns.rem_euclid(HUNDRED_NS_PER_SECOND);
-    let nanos = u32::try_from(sub_second_100ns.checked_mul(100)?).ok()?;
+    let nanos = i32::try_from(sub_second_100ns.checked_mul(100)?).ok()?;
 
-    chrono::Utc
-        .timestamp_opt(seconds, nanos)
-        .single()
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
+    let ts = Timestamp::new(seconds, nanos).ok()?;
+    let dt = jiff::tz::TimeZone::UTC.to_datetime(ts);
+    Some(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+    ))
 }
 
 fn build_folder_path(parent_path: Option<&str>, folder_name: &str) -> String {
@@ -225,17 +286,17 @@ impl ExportCoordinator {
     /// Create a new export coordinator
     #[must_use]
     pub fn new(args: ExportArgs) -> Self {
-        // Initialize keyword matcher if keywords provided
+        // Initialize keyword matcher if keywords provided (trimmed, lowercased, non-empty)
         let keyword_matcher = args
-            .keywords
-            .as_ref()
-            .map(|kws| KeywordMatcher::new(kws.clone()));
+            .normalized_keywords()
+            .filter(|kws| !kws.is_empty())
+            .map(KeywordMatcher::new);
 
-        // Initialize email matcher if emails provided
+        // Initialize email matcher if emails provided (trimmed, lowercased, non-empty)
         let email_matcher = args
-            .emails
-            .as_ref()
-            .map(|emails| EmailMatcher::new(emails.clone()));
+            .normalized_emails()
+            .filter(|emails| !emails.is_empty())
+            .map(EmailMatcher::new);
 
         Self {
             args,
@@ -316,7 +377,10 @@ impl ExportCoordinator {
                 .filter_map(|entry| {
                     entry.ok().and_then(|e| {
                         let path = e.path();
-                        if path.extension().is_some_and(|ext| ext == "pst") {
+                        if path
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("pst"))
+                        {
                             Some(path)
                         } else {
                             None
@@ -400,15 +464,32 @@ impl ExportCoordinator {
             crate::error::Error::Other(anyhow::anyhow!("Failed to open root folder: {e}"))
         })?;
 
-        // Track staged messages before this PST.
-        let staged_before = self.staged_exports.len();
+        // Pre-count messages in this PST for live progress reporting when not quiet.
+        let pst_total = if reporter.is_quiet() {
+            0
+        } else {
+            count_folder_messages(&store, &root_folder)
+        };
+        let mut pst_seen = 0_usize;
 
-        // Recursively collect messages from all folders.
-        self.export_folder_messages(&store, &root_folder, reporter, None, &pst_store_name);
+        // Track exported messages before this PST.
+        let exported_before = (self.next_sequence - 1) as usize;
+
+        // Recursively export (streaming when --conversations is off, staging when on).
+        self.export_folder_messages(
+            &store,
+            &root_folder,
+            reporter,
+            None,
+            &pst_store_name,
+            &mut pst_seen,
+            pst_total,
+        );
 
         // Update total messages in reporter
-        let messages_exported = self.staged_exports.len() - staged_before;
-        reporter.set_total_messages((self.next_sequence - 1) as usize);
+        let total_exported = (self.next_sequence - 1) as usize;
+        let messages_exported = total_exported - exported_before;
+        reporter.set_total_messages(total_exported);
 
         eprintln!(
             "✅ Exported {} messages from {}",
@@ -420,7 +501,7 @@ impl ExportCoordinator {
     }
 
     /// Recursively export messages from a folder and its subfolders
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn export_folder_messages(
         &mut self,
         store: &Rc<dyn Store>,
@@ -428,6 +509,8 @@ impl ExportCoordinator {
         reporter: &mut ProgressReporter,
         parent_folder_path: Option<&str>,
         pst_store_name: &str,
+        pst_seen: &mut usize,
+        pst_total: usize,
     ) {
         let folder_name = folder
             .properties()
@@ -439,6 +522,11 @@ impl ExportCoordinator {
         if let Some(contents_table) = folder.contents_table() {
             // Process each message in the folder
             for row in contents_table.rows_matrix() {
+                *pst_seen += 1;
+                if pst_total > 0 {
+                    reporter.update_progress(*pst_seen, pst_total);
+                }
+
                 // Create entry ID for this message
                 let node_id = NodeId::from(u32::from(row.id()));
                 let entry_id = match store.properties().make_entry_id(node_id) {
@@ -452,29 +540,27 @@ impl ExportCoordinator {
                 // Open and read the message
                 match store.open_message(&entry_id, None) {
                     Ok(message) => {
-                        let seq = self.next_sequence_number();
-
                         // Extract message data from PST message object
-                        let message_data = extract_message_data(&message, &folder_path);
+                        let message_data = extract_message_data(&message, &folder_path, 0);
 
                         let should_export = self.args.drafts || !message_data.is_draft;
-
-                        let mut is_duplicate = false;
-
-                        if should_export {
-                            // Check for duplicates among exported messages
-                            let identifier =
-                                crate::duplicate::generate_message_identifier(&message_data);
-                            let (dup, _first_seq) =
-                                self.duplicate_tracker.check_and_record(&identifier, seq);
-                            is_duplicate = dup;
-
-                            if is_duplicate {
-                                self.duplicate_count += 1;
-                                reporter.record_duplicate();
-                            }
-                        } else {
+                        if !should_export {
                             reporter.record_draft_skipped();
+                            continue;
+                        }
+
+                        let seq = self.next_sequence_number();
+
+                        // Check for duplicates among exported messages
+                        let identifier =
+                            crate::duplicate::generate_message_identifier(&message_data);
+                        let (dup, _first_seq) =
+                            self.duplicate_tracker.check_and_record(&identifier, seq);
+                        let is_duplicate = dup;
+
+                        if is_duplicate {
+                            self.duplicate_count += 1;
+                            reporter.record_duplicate();
                         }
 
                         // Perform keyword matching if enabled.
@@ -514,15 +600,33 @@ impl ExportCoordinator {
                                 vec![]
                             };
 
-                        if should_export {
-                            self.staged_exports.push(StagedExportRecord {
-                                sequence_number: seq,
-                                message_data,
-                                pst_store_name: pst_store_name.to_string(),
-                                is_duplicate,
-                                matched_keywords,
-                                matched_emails,
-                            });
+                        let record = StagedExportRecord {
+                            sequence_number: seq,
+                            message_data,
+                            pst_store_name: pst_store_name.to_string(),
+                            is_duplicate,
+                            matched_keywords,
+                            matched_emails,
+                        };
+
+                        if self.args.conversations {
+                            self.staged_exports.push(record);
+                        } else {
+                            // Stream directly to disk so large Purview PST sets stay bounded in RAM.
+                            let exporter = MessageExporter::new(self.args.output.clone());
+                            let artifact_options = ExportArtifactOptions {
+                                metadata: self.args.metadata,
+                                attachments: self.args.attachments,
+                                headers: self.args.headers,
+                            };
+                            Self::write_staged_export_record(
+                                &exporter,
+                                &mut self.csv_exporter,
+                                artifact_options,
+                                &record,
+                                None,
+                                reporter,
+                            );
                         }
                     }
                     Err(e) => {
@@ -559,6 +663,8 @@ impl ExportCoordinator {
                         reporter,
                         Some(folder_path.as_str()),
                         pst_store_name,
+                        pst_seen,
+                        pst_total,
                     );
                 }
             }
@@ -570,20 +676,21 @@ impl ExportCoordinator {
             return;
         }
 
+        let staged = std::mem::take(&mut self.staged_exports);
         let exporter = MessageExporter::new(self.args.output.clone());
         let artifact_options = ExportArtifactOptions {
             metadata: self.args.metadata,
             attachments: self.args.attachments,
             headers: self.args.headers,
         };
-        let mut conversation_assignments = std::collections::HashMap::new();
-
-        if self.args.conversations {
-            conversation_assignments = build_conversation_assignments(&self.staged_exports);
-        }
+        let conversation_assignments = if self.args.conversations {
+            build_conversation_assignments(&staged)
+        } else {
+            HashMap::new()
+        };
 
         let csv_exporter = &mut self.csv_exporter;
-        for record in &self.staged_exports {
+        for record in &staged {
             let conversation_folder = conversation_assignments
                 .get(&record.sequence_number)
                 .map(std::string::String::as_str);
@@ -642,6 +749,7 @@ impl ExportCoordinator {
                 &record.matched_keywords,
                 &record.matched_emails,
             ) {
+                reporter.record_error();
                 error = 1;
                 eprintln!(
                     "Warning: Failed to export metadata for message {}: {}",
@@ -658,6 +766,7 @@ impl ExportCoordinator {
                 conversation_folder,
                 &attachment_plan,
             ) {
+                reporter.record_error();
                 error = 1;
                 eprintln!(
                     "Warning: Failed to export attachments for message {}: {}",
@@ -673,6 +782,7 @@ impl ExportCoordinator {
                 record.is_duplicate,
                 conversation_folder,
             ) {
+                reporter.record_error();
                 error = 1;
                 eprintln!(
                     "Warning: Failed to export headers for message {}: {}",
@@ -709,6 +819,29 @@ impl ExportCoordinator {
     }
 }
 
+/// Maximum recursion depth for embedded message attachments.
+const MAX_EMBEDDED_MESSAGE_DEPTH: usize = 4;
+
+/// Count total messages across a folder and its subfolders (used for progress reporting).
+fn count_folder_messages(store: &Rc<dyn Store>, folder: &Rc<dyn Folder>) -> usize {
+    let mut count = folder
+        .contents_table()
+        .map_or(0, |table| table.rows_matrix().count());
+
+    if let Some(hierarchy_table) = folder.hierarchy_table() {
+        for row in hierarchy_table.rows_matrix() {
+            let node_id = NodeId::from(u32::from(row.id()));
+            if let Ok(entry_id) = store.properties().make_entry_id(node_id) {
+                if let Ok(subfolder) = store.open_folder(&entry_id) {
+                    count += count_folder_messages(store, &subfolder);
+                }
+            }
+        }
+    }
+
+    count
+}
+
 /// Extract message data from a PST message object into our export format
 #[allow(
     clippy::unreadable_literal,
@@ -716,7 +849,7 @@ impl ExportCoordinator {
     clippy::cast_sign_loss,
     clippy::too_many_lines
 )]
-fn extract_message_data(message: &Rc<dyn Message>, folder_path: &str) -> MessageData {
+fn extract_message_data(message: &Rc<dyn Message>, folder_path: &str, depth: usize) -> MessageData {
     let props = message.properties();
 
     // Extract message flags value (0x0E07 - PidTagMessageFlags)
@@ -757,8 +890,14 @@ fn extract_message_data(message: &Rc<dyn Message>, folder_path: &str) -> Message
         });
     let from = format_email_field(sender_name.as_deref(), sender_smtp.as_deref());
 
-    // Extract message ID
-    let message_id = props.get(0x1035).and_then(PropertyValueExt::as_string); // PidTagInternetMessageId
+    // Extract transport headers
+    let headers = props.get(0x007D).and_then(PropertyValueExt::as_string); // PidTagTransportMessageHeaders
+
+    // Extract message ID, falling back to transport headers if PidTagInternetMessageId is missing
+    let message_id = props
+        .get(0x1035)
+        .and_then(PropertyValueExt::as_string) // PidTagInternetMessageId
+        .or_else(|| headers.as_deref().and_then(extract_message_id_from_headers));
 
     // Extract conversation fields
     let conversation_id = props
@@ -768,30 +907,31 @@ fn extract_message_data(message: &Rc<dyn Message>, folder_path: &str) -> Message
         .get(0x0071) // PidTagConversationIndex
         .and_then(PropertyValueExt::as_binary);
 
-    // Extract date
+    // Extract date: prefer delivery time (0x0E06), fall back to client submit time (0x0039)
     let date = props
         .get(0x0E06) // PidTagMessageDeliveryTime
+        .or_else(|| props.get(0x0039)) // PidTagClientSubmitTime
         .and_then(|prop| match prop {
             PropertyValue::Time(t) => filetime_to_rfc3339(*t),
             _ => None,
         })
         .unwrap_or_else(|| "Unknown".to_string());
 
+    // Extract internet codepage (0x3FDE - PidTagInternetCodepage) for binary HTML decoding
+    let internet_codepage = props.get(0x3FDE).and_then(PropertyValueExt::as_i32);
+
     // Extract body (HTML > RTF > Plain text)
     let body_html = props
         .get(0x1013)
-        .and_then(PropertyValueExt::as_string_or_binary_utf8); // PidTagHtmlBody
+        .and_then(|v| v.as_string_or_binary_html(internet_codepage)); // PidTagHtmlBody
     let body_rtf = props.get(0x1009).and_then(PropertyValueExt::as_binary); // PidTagRtfCompressed
     let body_plain = props.get(0x1000).and_then(PropertyValueExt::as_string); // PidTagBody
 
-    // Extract transport headers
-    let headers = props.get(0x007D).and_then(PropertyValueExt::as_string); // PidTagTransportMessageHeaders
-
-    // Extract message size
+    // Extract message size (ignore negative values rather than wrapping)
     let size_bytes = props
         .get(0x0E08) // PidTagMessageSize
         .and_then(PropertyValueExt::as_i32)
-        .map(|i| i as u64);
+        .and_then(|i| u64::try_from(i).ok());
 
     // Extract message flags (0x0E07 - PidTagMessageFlags)
     let flags = if flags_val != 0 {
@@ -822,7 +962,7 @@ fn extract_message_data(message: &Rc<dyn Message>, folder_path: &str) -> Message
 
     // Extract attachments from attachment table sub-nodes
     let attachments = if let Some(attachment_table) = message.attachment_table() {
-        extract_attachments(message.as_ref(), attachment_table.as_ref())
+        extract_attachments(message.as_ref(), attachment_table.as_ref(), folder_path, depth)
     } else {
         Vec::new()
     };
@@ -854,6 +994,34 @@ fn extract_message_data(message: &Rc<dyn Message>, folder_path: &str) -> Message
         conversation_id,
         conversation_index,
     }
+}
+
+/// Extract the `Message-ID` header value from raw RFC 5322 transport headers.
+fn extract_message_id_from_headers(headers: &str) -> Option<String> {
+    let mut lines = headers.lines().peekable();
+    while let Some(line) = lines.next() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("message-id:") {
+            let value_start = line.len() - rest.len();
+            let mut value = line[value_start..].trim().to_string();
+            // Handle folded continuation lines starting with space or tab
+            while let Some(&next) = lines.peek() {
+                if next.starts_with(' ') || next.starts_with('\t') {
+                    if !value.is_empty() {
+                        value.push(' ');
+                    }
+                    value.push_str(next.trim());
+                    lines.next();
+                } else {
+                    break;
+                }
+            }
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
 }
 
 /// Check if an address string looks like a valid SMTP email address.
@@ -944,6 +1112,8 @@ fn extract_recipients(
 fn extract_attachments(
     message: &dyn outlook_pst::messaging::message::Message,
     attachment_table: &dyn outlook_pst::ltp::table_context::TableContext,
+    folder_path: &str,
+    depth: usize,
 ) -> Vec<Attachment> {
     use outlook_pst::messaging::attachment::AttachmentData;
 
@@ -1002,17 +1172,38 @@ fn extract_attachments(
         // Get content location (PidTagAttachContentLocation, 0x3713)
         let content_location = props.get(0x3713).and_then(PropertyValueExt::as_string);
 
-        // Get attachment data
-        let attachment_data = match data {
-            Some(AttachmentData::Binary(bin)) => Some(bin.buffer().to_vec()),
-            _ => None,
+        // Get attachment data (binary payload or embedded message rendered as HTML)
+        let (effective_filename, effective_content_type, attachment_data) = match data {
+            Some(AttachmentData::Binary(bin)) => (filename, content_type, Some(bin.buffer().to_vec())),
+            Some(AttachmentData::Message(embedded)) if depth < MAX_EMBEDDED_MESSAGE_DEPTH => {
+                let embedded_data = extract_message_data(&embedded, folder_path, depth + 1);
+                let embedded_html = exporter::render_message_html(&embedded_data, None);
+                let name = filename
+                    .filter(|s| !s.trim().is_empty())
+                    .map_or_else(
+                        || format!("{}.html", embedded_data.subject),
+                        |n| {
+                            if n.to_ascii_lowercase().ends_with(".html") {
+                                n
+                            } else {
+                                format!("{n}.html")
+                            }
+                        },
+                    );
+                (
+                    Some(name),
+                    Some("text/html".to_string()),
+                    Some(embedded_html.into_bytes()),
+                )
+            }
+            _ => (filename, content_type, None),
         };
 
-        if let (Some(fname), Some(data_bytes)) = (filename, attachment_data) {
+        if let (Some(fname), Some(data_bytes)) = (effective_filename, attachment_data) {
             attachments.push(Attachment {
                 filename: fname,
                 data: data_bytes,
-                content_type,
+                content_type: effective_content_type,
                 content_id,
                 content_location,
             });
@@ -1075,7 +1266,7 @@ mod tests {
     #[test]
     fn test_decode_html_binary_utf8() {
         let html = b"<p>Hello</p>";
-        assert_eq!(decode_html_binary(html), Some("<p>Hello</p>".to_string()));
+        assert_eq!(decode_html_binary(html, None), Some("<p>Hello</p>".to_string()));
     }
 
     #[test]
@@ -1085,7 +1276,7 @@ mod tests {
             b'/', 0x00, b'p', 0x00, b'>', 0x00,
         ];
         assert_eq!(
-            decode_html_binary(&html_utf16le),
+            decode_html_binary(&html_utf16le, None),
             Some("<p>Hi</p>".to_string())
         );
     }
@@ -1096,8 +1287,26 @@ mod tests {
             b'<', b'p', b'>', b'R', 0xE9, b's', b'u', b'm', 0xE9, b'<', b'/', b'p', b'>',
         ];
         assert_eq!(
-            decode_html_binary(&html_cp1252),
+            decode_html_binary(&html_cp1252, None),
             Some("<p>Résumé</p>".to_string())
+        );
+    }
+
+    #[test]
+    fn test_decode_html_binary_codepage_and_meta_charset() {
+        // ISO-8859-2 byte 0xB9 is 'š' (in Windows-1252 it would be '¹')
+        let iso_8859_2 = [b'<', b'p', b'>', 0xB9, b'<', b'/', b'p', b'>'];
+        assert_eq!(
+            decode_html_binary(&iso_8859_2, Some(28592)),
+            Some("<p>š</p>".to_string())
+        );
+
+        let mut with_meta = b"<meta charset=\"iso-8859-2\"><p>".to_vec();
+        with_meta.push(0xB9);
+        with_meta.extend_from_slice(b"</p>");
+        assert_eq!(
+            decode_html_binary(&with_meta, None),
+            Some("<meta charset=\"iso-8859-2\"><p>š</p>".to_string())
         );
     }
 
@@ -1156,5 +1365,20 @@ mod tests {
         assert!(assignments.contains_key(&4));
         assert!(assignments.contains_key(&5));
         assert!(assignments.contains_key(&6));
+    }
+
+    #[test]
+    fn test_extract_message_id_from_headers() {
+        let headers = "From: a@example.com\r\nMessage-ID: <abc@example.com>\r\nSubject: Hi\r\n";
+        assert_eq!(
+            extract_message_id_from_headers(headers),
+            Some("<abc@example.com>".to_string())
+        );
+
+        let folded = "Message-Id:\r\n <folded@example.com>\r\nSubject: Hi\r\n";
+        assert_eq!(
+            extract_message_id_from_headers(folded),
+            Some("<folded@example.com>".to_string())
+        );
     }
 }
